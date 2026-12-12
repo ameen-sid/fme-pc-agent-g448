@@ -34,18 +34,29 @@ DEVICE_STATE_RE = re.compile(
 SHUTDOWN_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+([+-]\d{2}:\d{2}).*?(Application is shutting down|Shut down complete|ShiftManagerService is starting)"
 )
-JOB_PERF_RE = re.compile(
-    r"AddOrUpdateJobPerformanceRecord-jobList:\s*(\[.*\])\s*$"
+JOB_STATE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+([+-]\d{2}:\d{2}).*?HandleEventJobState-newJobKey:\s*([^,]+),\s*State:\s*\"([^\"]+)\""
 )
-END_STEP_RE = re.compile(
-    r"EndCurrentWorkflowStep-_jobStateMachineList:\s*(\[.*\])\s*$"
+JOB_JSON_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+([+-]\d{2}:\d{2}).*?(?:AddOrUpdateJobPerformanceRecord-jobList|AddJobWorkflowPerformanceRecord-_jobWorkflowStateMachineList|EndCurrentWorkflowStep-_jobStateMachineList|EndUpdateJobPerformanceRecord-endList):\s*(\[.*\])\s*$"
 )
 
 DEVICE_STATE_MAP: dict[str, tuple[int, str]] = {
     "Running": (4, "RUNNING"),
+    "Producing": (4, "RUNNING"),
+    "Productive": (4, "RUNNING"),
+    "Sample": (4, "RUNNING"),
+    "Verification": (4, "RUNNING"),
+    "Positioning": (4, "RUNNING"),
+    "InWork": (4, "RUNNING"),
     "Ready": (2, "IDLE"),
     "WaitingForOperator": (2, "IDLE"),
     "Paused": (2, "IDLE"),
+    "BatchInterrupt": (2, "IDLE"),
+    "ChangeMaterial": (2, "IDLE"),
+    "End": (2, "IDLE"),
+    "Done": (2, "IDLE"),
+    "Rejected": (2, "IDLE"),
     "PowerOff": (1, "POWER_OFF"),
 }
 
@@ -212,14 +223,54 @@ class TopwinLogTracker:
                 self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
             return changed
 
-        m_job = JOB_PERF_RE.search(line) or END_STEP_RE.search(line)
+        m_js = JOB_STATE_RE.match(line)
+        if m_js:
+            ts_str, _tz, job_key, job_state = m_js.groups()
+            if job_state in ("InWork", "Done", "Rejected"):
+                dt = parse_log_timestamp(ts_str)
+                code, mapped = DEVICE_STATE_MAP[job_state]
+                if mapped != self.log_status or job_state != self.state_name:
+                    changed = True
+                if mapped == "RUNNING" and self.running_since_dt is None and dt is not None:
+                    self.running_since_dt = dt
+                elif mapped != "RUNNING":
+                    self.running_since_dt = None
+                self.log_status = mapped
+                self.state_code = code
+                self.state_name = job_state
+                self.last_event = f"JobState({job_key.strip()}): {job_state}"
+                if dt is not None:
+                    self.last_event_dt = dt
+                    self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+            return changed
+
+        m_job = JOB_JSON_RE.match(line)
         if m_job:
+            ts_str, _tz, json_str = m_job.groups()
+            dt = parse_log_timestamp(ts_str)
             try:
-                arr = json.loads(m_job.group(1))
+                arr = json.loads(json_str)
                 if isinstance(arr, list) and arr:
-                    avg = arr[0].get("AverageSpeed")
+                    item = arr[-1]
+                    avg = item.get("AverageSpeed")
                     if isinstance(avg, (int, float)) and avg > 0:
                         self.pcs_per_hr = int(round(avg))
+                    cur_state = item.get("CurrentState")
+                    if isinstance(cur_state, str) and cur_state in DEVICE_STATE_MAP:
+                        code, mapped = DEVICE_STATE_MAP[cur_state]
+                        if mapped != self.log_status or cur_state != self.state_name:
+                            changed = True
+                        if mapped == "RUNNING" and self.running_since_dt is None and dt is not None:
+                            self.running_since_dt = dt
+                        elif mapped != "RUNNING":
+                            self.running_since_dt = None
+                        self.log_status = mapped
+                        self.state_code = code
+                        self.state_name = cur_state
+                        self.last_event = f"CurrentState: {cur_state}"
+                        if dt is not None:
+                            self.last_event_dt = dt
+                            self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
             except (ValueError, TypeError):
                 pass
         return changed
