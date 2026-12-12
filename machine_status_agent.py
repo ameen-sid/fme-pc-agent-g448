@@ -49,10 +49,10 @@ DEVICE_STATE_MAP: dict[str, tuple[int, str]] = {
     "Verification": (4, "RUNNING"),
     "Positioning": (4, "RUNNING"),
     "InWork": (4, "RUNNING"),
-    "BatchInterrupt": (4, "RUNNING"),
     "Ready": (2, "IDLE"),
     "WaitingForOperator": (2, "IDLE"),
     "Paused": (2, "IDLE"),
+    "BatchInterrupt": (2, "IDLE"),
     "ChangeMaterial": (2, "IDLE"),
     "End": (2, "IDLE"),
     "Done": (2, "IDLE"),
@@ -176,6 +176,7 @@ class TopwinLogTracker:
         self.last_event_dt: datetime | None = None
         self.last_heartbeat_at: str | None = None
         self.running_since_dt: datetime | None = None
+        self._job_ticks: dict[str, tuple[int, int]] = {}  # job_key -> (active_ticks, idle_ticks)
 
     def _process_line(self, line: str) -> bool:
         changed = False
@@ -256,9 +257,40 @@ class TopwinLogTracker:
                     if isinstance(avg, (int, float)) and avg > 0:
                         self.pcs_per_hr = int(round(avg))
                     cur_state = item.get("CurrentState")
-                    if isinstance(cur_state, str) and cur_state in DEVICE_STATE_MAP:
-                        code, mapped = DEVICE_STATE_MAP[cur_state]
-                        if mapped != self.log_status or cur_state != self.state_name:
+                    job_key = str(item.get("JobKey") or "")
+                    active_ticks = (
+                        int(item.get("Productive") or 0)
+                        + int(item.get("Sample") or 0)
+                        + int(item.get("Verification") or 0)
+                        + int(item.get("Positioning") or 0)
+                    )
+                    idle_ticks = (
+                        int(item.get("Ready") or 0)
+                        + int(item.get("WaitingForOperator") or 0)
+                        + int(item.get("Paused") or 0)
+                        + int(item.get("Error") or 0)
+                    )
+                    prev_ticks = self._job_ticks.get(job_key)
+                    self._job_ticks[job_key] = (active_ticks, idle_ticks)
+
+                    resolved_state = cur_state if isinstance(cur_state, str) else ""
+                    if resolved_state == "BatchInterrupt":
+                        total_h = int(item.get("TotalHarnesses") or 0)
+                        done_h = int(item.get("CompletedHarnesses") or 0)
+                        cur_job_state = str(item.get("CurrentJobState") or "")
+                        if cur_job_state == "InWork" and (total_h == 0 or done_h < total_h):
+                            resolved_state = "Producing"
+                    elif prev_ticks is not None and resolved_state in (
+                        "Producing", "Productive", "Sample", "Verification", "Positioning"
+                    ):
+                        d_active = active_ticks - prev_ticks[0]
+                        d_idle = idle_ticks - prev_ticks[1]
+                        if d_idle > d_active and d_idle > 0:
+                            resolved_state = "WaitingForOperator"
+
+                    if resolved_state in DEVICE_STATE_MAP:
+                        code, mapped = DEVICE_STATE_MAP[resolved_state]
+                        if mapped != self.log_status or resolved_state != self.state_name:
                             changed = True
                         if mapped == "RUNNING" and self.running_since_dt is None and dt is not None:
                             self.running_since_dt = dt
@@ -266,8 +298,8 @@ class TopwinLogTracker:
                             self.running_since_dt = None
                         self.log_status = mapped
                         self.state_code = code
-                        self.state_name = cur_state
-                        self.last_event = f"CurrentState: {cur_state}"
+                        self.state_name = resolved_state
+                        self.last_event = f"CurrentState: {resolved_state}"
                         if dt is not None:
                             self.last_event_dt = dt
                             self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
