@@ -1,26 +1,53 @@
-"""Production PC status agent for Komax G_448 (TopwinLogger).
+"""Production PC status agent for Komax G_448 (KomaxHMI + TopwinLogger).
 
-Tails TopwinLogger\\Logs\\LogOutputYYYYMMDD.txt for real-time machine state
-(RUNNING / IDLE / POWER_OFF), checks the TopwinLogger process, and queries
-TopwinLogger\\Data\\app.db (read-only) for shift-wise production count and
-runtime (no CFM errors), pushing live status to the FME LAN server.
+Tails KomaxHMI\\Log\\LogOutputYYYYMMDD.jsonl (primary) and/or
+TopwinLogger\\Logs\\LogOutputYYYYMMDD.txt for real-time machine state
+(RUNNING / IDLE / POWER_OFF), checks the machine process, and queries
+TopwinLogger\\Data\\app.db (read-only) for shift-wise production count,
+runtime, and Side 1 / Side 2 CFM errors, pushing live status to the FME server.
+Uses only Python standard library modules.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import ctypes
 from datetime import datetime, timedelta, timezone
+import getpass
 import glob
 import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
+import random
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 import urllib.error
 import urllib.request
+
+VERSION = "2.0.0"
+BASE_DIR = Path(__file__).resolve().parent
+LOGS_DIR = BASE_DIR / "logs"
+DATA_DIR = BASE_DIR / "data"
+LOG_FILE = LOGS_DIR / "agent.log"
+HEARTBEAT_FILE = DATA_DIR / "heartbeat.txt"
+LAST_EXIT_FILE = DATA_DIR / "last_exit.txt"
+LOCK_FILE = DATA_DIR / "agent.lock"
+
+HEARTBEAT_FILE_INTERVAL_SEC = 60.0
+DEFAULT_WATCHDOG_MINUTES = 5.0
+BACKOFF_MIN_SEC = 2.0
+BACKOFF_MAX_SEC = 60.0
+
+stop_event = threading.Event()
 
 # Production day runs 06:00 -> 06:00 local time:
 #   Shift A: 06:00 - 14:30
@@ -40,6 +67,7 @@ JOB_STATE_RE = re.compile(
 JOB_JSON_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+([+-]\d{2}:\d{2}).*?(?:AddOrUpdateJobPerformanceRecord-jobList|AddJobWorkflowPerformanceRecord-_jobWorkflowStateMachineList|EndCurrentWorkflowStep-_jobStateMachineList|EndUpdateJobPerformanceRecord-endList):\s*(\[.*\])\s*$"
 )
+HMI_RUNNING_STATE_RE = re.compile(r"RunningState=([A-Za-z]+)")
 
 DEVICE_STATE_MAP: dict[str, tuple[int, str]] = {
     "Running": (4, "RUNNING"),
@@ -53,17 +81,154 @@ DEVICE_STATE_MAP: dict[str, tuple[int, str]] = {
     "WaitingForOperator": (2, "IDLE"),
     "Paused": (2, "IDLE"),
     "BatchInterrupt": (2, "IDLE"),
+    "Interrupted": (2, "IDLE"),
+    "Stopped": (2, "IDLE"),
     "ChangeMaterial": (2, "IDLE"),
     "End": (2, "IDLE"),
     "Done": (2, "IDLE"),
     "Rejected": (2, "IDLE"),
     "PowerOff": (1, "POWER_OFF"),
+    "Off": (1, "POWER_OFF"),
+    "Shutdown": (1, "POWER_OFF"),
 }
 
 
+def now_str() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def has_console() -> bool:
+    try:
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    except Exception:
+        return False
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Check whether a Windows process with the given PID is currently running."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ctypes.GetLastError() == 5
+    try:
+        exit_code = ctypes.c_ulong()
+        if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return exit_code.value == 259
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def setup_logging() -> logging.Logger:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    logger = logging.getLogger("g448_agent")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    handler = RotatingFileHandler(
+        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+
+    def handle_exception(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        logger.critical("Uncaught exception", exc_info=(exc_type, exc_value, exc_tb))
+
+    def handle_thread_exception(args: threading.ExceptHookArgs):
+        if args.exc_type is SystemExit:
+            return
+        logger.critical(
+            "Uncaught thread exception in %s",
+            args.thread.name if args.thread else "unknown",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = handle_exception
+    threading.excepthook = handle_thread_exception
+    return logger
+
+
+def acquire_lock(logger: logging.Logger) -> bool:
+    if LOCK_FILE.exists():
+        try:
+            old_pid = int(LOCK_FILE.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
+            old_pid = -1
+        if is_pid_alive(old_pid):
+            logger.error("Another instance is already running (PID %d). Exiting.", old_pid)
+            return False
+        logger.warning("Taking over stale lock file (old PID %d).", old_pid)
+    LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    return True
+
+
+def check_previous_run(logger: logging.Logger) -> None:
+    if HEARTBEAT_FILE.exists():
+        try:
+            last_hb = HEARTBEAT_FILE.read_text(encoding="utf-8").strip()
+            logger.info("Previous run last heartbeat: %s", last_hb)
+        except OSError as exc:
+            logger.warning("Could not read heartbeat.txt: %s", exc)
+
+    clean = False
+    if LAST_EXIT_FILE.exists():
+        try:
+            content = LAST_EXIT_FILE.read_text(encoding="utf-8").strip()
+            clean = content.startswith("clean_shutdown")
+        except OSError:
+            clean = False
+        try:
+            LAST_EXIT_FILE.unlink()
+        except OSError as exc:
+            logger.warning("Could not delete last_exit.txt: %s", exc)
+
+    if not clean:
+        logger.warning("Previous run did not shut down cleanly (crash, kill or power loss)")
+
+
+def register_signals() -> None:
+    def on_signal(_signum, _frame):
+        stop_event.set()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, on_signal)
+
+
+def check_dependencies(logger: logging.Logger) -> bool:
+    required = ("json", "sqlite3", "urllib.request", "logging.handlers", "ctypes", "subprocess")
+    for mod in required:
+        try:
+            __import__(mod)
+        except ImportError as exc:
+            logger.critical("Missing required Python module '%s': %s", mod, exc)
+            return False
+    return True
+
+
 def load_config(config_path: Path) -> dict[str, Any]:
-    with config_path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
+    resolved = config_path if config_path.is_absolute() else (BASE_DIR / config_path)
+    if not resolved.exists():
+        raise FileNotFoundError(f"Config file not found: {resolved}")
+    with resolved.open("r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Config must be a JSON object: {resolved}")
+    missing = [k for k in ("machine_id", "server_url", "db_path") if not str(cfg.get(k) or "").strip()]
+    if missing:
+        raise ValueError(f"Missing required config key(s): {', '.join(missing)}")
+    return cfg
 
 
 def is_process_running(process_name: str) -> bool:
@@ -119,7 +284,6 @@ def parse_utc_timestamp(ts_str: str | None) -> datetime | None:
     if not ts_str or ts_str.startswith("0001-01-01"):
         return None
     s = ts_str.strip().replace("T", " ").rstrip("Z")
-    # Truncate fractional seconds beyond 6 digits (Python fromisoformat limit)
     if "." in s:
         base, frac = s.split(".", 1)
         s = f"{base}.{frac[:6]}"
@@ -134,6 +298,11 @@ def parse_utc_timestamp(ts_str: str | None) -> datetime | None:
 
 def parse_log_timestamp(ts_str: str) -> datetime | None:
     s = ts_str.strip()
+    if "+" in s[10:]:
+        s = s[: s.rfind("+")]
+    elif "-" in s[19:]:
+        s = s[: s.rfind("-")]
+    s = s.rstrip("Z").replace("T", " ")
     if "." in s:
         base, frac = s.split(".", 1)
         s = f"{base}.{frac[:6]}"
@@ -143,8 +312,10 @@ def parse_log_timestamp(ts_str: str) -> datetime | None:
         return None
 
 
-def find_logs_for_prod_day(log_dir: Path, prod_date_str: str) -> list[Path]:
-    """Return LogOutputYYYYMMDD.txt files covering prod_date_str (06:00->06:00)."""
+def find_logs_for_prod_day(log_dir: Path, prod_date_str: str, ext: str = "txt") -> list[Path]:
+    """Return LogOutputYYYYMMDD.<ext> files covering prod_date_str (06:00->06:00)."""
+    if not log_dir.exists():
+        return []
     try:
         prod_dt = datetime.strptime(prod_date_str, "%Y%m%d")
     except ValueError:
@@ -152,18 +323,18 @@ def find_logs_for_prod_day(log_dir: Path, prod_date_str: str) -> list[Path]:
     next_day_str = (prod_dt + timedelta(days=1)).strftime("%Y%m%d")
     files: list[Path] = []
     for d in (prod_date_str, next_day_str):
-        p = log_dir / f"LogOutput{d}.txt"
+        p = log_dir / f"LogOutput{d}.{ext}"
         if p.exists():
             files.append(p)
     if not files:
-        candidates = sorted(Path(p) for p in glob.glob(str(log_dir / "LogOutput*.txt")))
+        candidates = sorted(Path(p) for p in glob.glob(str(log_dir / f"LogOutput*.{ext}")))
         if candidates:
             files.append(candidates[-1])
     return files
 
 
-class TopwinLogTracker:
-    """Tails TopwinLogger daily LogOutputYYYYMMDD.txt for real-time state."""
+class KomaxHmiLogTracker:
+    """Tails KomaxHMI\\Log\\LogOutputYYYYMMDD.jsonl for real-time machine state & rate."""
 
     def __init__(self) -> None:
         self.current_file: Path | None = None
@@ -175,8 +346,141 @@ class TopwinLogTracker:
         self.last_event: str | None = None
         self.last_event_dt: datetime | None = None
         self.last_heartbeat_at: str | None = None
-        self.running_since_dt: datetime | None = None
-        self._job_ticks: dict[str, tuple[int, int]] = {}  # job_key -> (active_ticks, idle_ticks)
+        self.last_crimp_at: str | None = None
+        self._crimp_times: deque[datetime] = deque()
+
+    def _prune_crimps(self, now_dt: datetime | None = None) -> None:
+        cutoff = (now_dt or datetime.now()) - timedelta(hours=1)
+        while self._crimp_times and self._crimp_times[0] < cutoff:
+            self._crimp_times.popleft()
+        self.pcs_per_hr = len(self._crimp_times)
+
+    def _process_line(self, line: str) -> bool:
+        line = line.strip()
+        if not line:
+            return False
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            return False
+
+        props = obj.get("Properties") or {}
+        cls = props.get("ClassName", "")
+        ts_raw = obj.get("Timestamp", "")
+        dt = parse_log_timestamp(ts_raw) if ts_raw else None
+        changed = False
+
+        if cls == "ChangeMachineStateQueueItemCommand":
+            running_state = str(props.get("1") or "").strip()
+            power_state = str(props.get("2") or "").strip()
+            reason = props.get("3")
+            if power_state in ("Off", "PowerOff", "Shutdown"):
+                code, mapped = (1, "POWER_OFF")
+                s_name = power_state
+            else:
+                code, mapped = DEVICE_STATE_MAP.get(running_state, (2, "IDLE"))
+                s_name = running_state or "Ready"
+            if mapped != self.log_status or s_name != self.state_name:
+                changed = True
+            self.log_status = mapped
+            self.state_code = code
+            self.state_name = s_name
+            self.last_event = f"HMI State: {s_name}" + (f" ({reason})" if reason else "")
+            if dt is not None:
+                self.last_event_dt = dt
+                self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+            return changed
+
+        if cls == "MachineStateProvider" and props.get("0") == "UpdateRunningState":
+            cur = str(props.get("2") or "")
+            m = HMI_RUNNING_STATE_RE.search(cur)
+            if m:
+                running_state = m.group(1)
+                code, mapped = DEVICE_STATE_MAP.get(running_state, (2, "IDLE"))
+                if mapped != self.log_status or running_state != self.state_name:
+                    changed = True
+                self.log_status = mapped
+                self.state_code = code
+                self.state_name = running_state
+                self.last_event = f"MachineStateProvider: {running_state}"
+                if dt is not None:
+                    self.last_event_dt = dt
+                    self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+            return changed
+
+        if cls == "DepositBundleCommand" and props.get("0") == "DepositLeadsetAsync":
+            is_good = props.get("5")
+            if dt is not None:
+                self.last_crimp_at = dt.isoformat(timespec="milliseconds")
+                self.last_heartbeat_at = self.last_crimp_at
+                if is_good is True:
+                    self._crimp_times.append(dt)
+                    self._prune_crimps(dt)
+            return False
+
+        if cls == "ErrorQueueItemCommand":
+            msg = props.get("2")
+            if msg:
+                self.last_event = f"Error: {msg}"
+            if dt is not None:
+                self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+            return False
+
+        return False
+
+    def poll_log(self, log_dir: Path, prod_date_str: str) -> bool:
+        files = find_logs_for_prod_day(log_dir, prod_date_str, ext="jsonl")
+        if not files:
+            return False
+
+        changed = False
+        target = files[-1]
+        if self.current_file != target:
+            self.current_file = target
+            self.offset = 0
+            changed = True
+
+        try:
+            size = target.stat().st_size
+            if size < self.offset:
+                self.offset = 0
+            if size == self.offset:
+                self._prune_crimps()
+                return changed
+
+            with target.open("rb") as fh:
+                fh.seek(self.offset)
+                raw = fh.read()
+                last_nl = raw.rfind(b"\n")
+                if last_nl == -1:
+                    return changed
+                chunk = raw[: last_nl + 1].decode("utf-8", errors="replace")
+                self.offset += last_nl + 1
+
+            for line in chunk.splitlines():
+                if self._process_line(line):
+                    changed = True
+            self._prune_crimps()
+        except OSError:
+            pass
+        return changed
+
+
+class TopwinLogTracker:
+    """Tails TopwinLogger daily LogOutputYYYYMMDD.txt for real-time state (fallback)."""
+
+    def __init__(self) -> None:
+        self.current_file: Path | None = None
+        self.offset: int = 0
+        self.log_status: str = "IDLE"
+        self.state_code: int = 2
+        self.state_name: str = "Ready"
+        self.pcs_per_hr: int = 0
+        self.last_event: str | None = None
+        self.last_event_dt: datetime | None = None
+        self.last_heartbeat_at: str | None = None
+        self.last_crimp_at: str | None = None
+        self._job_ticks: dict[str, tuple[int, int]] = {}
 
     def _process_line(self, line: str) -> bool:
         changed = False
@@ -187,11 +491,6 @@ class TopwinLogTracker:
             code, mapped = DEVICE_STATE_MAP.get(dev_state, (2, "IDLE"))
             if mapped != self.log_status or dev_state != self.state_name:
                 changed = True
-            if mapped == "RUNNING" and self.running_since_dt is None and dt is not None:
-                self.running_since_dt = dt
-            elif mapped != "RUNNING":
-                self.running_since_dt = None
-
             self.log_status = mapped
             self.state_code = code
             self.state_name = dev_state
@@ -211,7 +510,6 @@ class TopwinLogTracker:
                 self.log_status = "POWER_OFF"
                 self.state_code = 1
                 self.state_name = "PowerOff"
-                self.running_since_dt = None
             else:
                 if self.log_status == "POWER_OFF":
                     changed = True
@@ -232,10 +530,6 @@ class TopwinLogTracker:
                 code, mapped = DEVICE_STATE_MAP[job_state]
                 if mapped != self.log_status or job_state != self.state_name:
                     changed = True
-                if mapped == "RUNNING" and self.running_since_dt is None and dt is not None:
-                    self.running_since_dt = dt
-                elif mapped != "RUNNING":
-                    self.running_since_dt = None
                 self.log_status = mapped
                 self.state_code = code
                 self.state_name = job_state
@@ -258,110 +552,111 @@ class TopwinLogTracker:
                         self.pcs_per_hr = int(round(avg))
                     cur_state = item.get("CurrentState")
                     job_key = str(item.get("JobKey") or "")
-                    active_ticks = (
-                        int(item.get("Productive") or 0)
-                        + int(item.get("Sample") or 0)
-                        + int(item.get("Verification") or 0)
-                        + int(item.get("Positioning") or 0)
-                    )
-                    idle_ticks = (
-                        int(item.get("Ready") or 0)
-                        + int(item.get("WaitingForOperator") or 0)
-                        + int(item.get("Paused") or 0)
-                        + int(item.get("Error") or 0)
-                    )
-                    prev_ticks = self._job_ticks.get(job_key)
-                    self._job_ticks[job_key] = (active_ticks, idle_ticks)
+                    if isinstance(cur_state, str) and cur_state in DEVICE_STATE_MAP:
+                        prod_ticks = int(item.get("Productive") or 0)
+                        idle_ticks = (
+                            int(item.get("Error") or 0)
+                            + int(item.get("WaitingForOperator") or 0)
+                            + int(item.get("Paused") or 0)
+                            + int(item.get("Ready") or 0)
+                            + int(item.get("BatchInterrupt") or 0)
+                        )
+                        prev = self._job_ticks.get(job_key)
+                        self._job_ticks[job_key] = (prod_ticks, idle_ticks)
 
-                    resolved_state = cur_state if isinstance(cur_state, str) else ""
-                    if resolved_state == "BatchInterrupt":
-                        total_h = int(item.get("TotalHarnesses") or 0)
-                        done_h = int(item.get("CompletedHarnesses") or 0)
-                        cur_job_state = str(item.get("CurrentJobState") or "")
-                        if cur_job_state == "InWork" and (total_h == 0 or done_h < total_h):
-                            resolved_state = "Producing"
-                    elif prev_ticks is not None and resolved_state in (
-                        "Producing", "Productive", "Sample", "Verification", "Positioning"
-                    ):
-                        d_active = active_ticks - prev_ticks[0]
-                        d_idle = idle_ticks - prev_ticks[1]
-                        if d_idle > d_active and d_idle > 0:
-                            resolved_state = "WaitingForOperator"
+                        mapped_name = cur_state
+                        if prev is not None:
+                            d_prod = prod_ticks - prev[0]
+                            d_idle = idle_ticks - prev[1]
+                            if d_prod > 0:
+                                code, mapped = (4, "RUNNING")
+                                mapped_name = "Running"
+                            elif d_idle > 0 and cur_state == "BatchInterrupt":
+                                code, mapped = (2, "IDLE")
+                            else:
+                                code, mapped = DEVICE_STATE_MAP[cur_state]
+                        else:
+                            code, mapped = DEVICE_STATE_MAP[cur_state]
 
-                    if resolved_state in DEVICE_STATE_MAP:
-                        code, mapped = DEVICE_STATE_MAP[resolved_state]
-                        if mapped != self.log_status or resolved_state != self.state_name:
+                        if mapped != self.log_status or mapped_name != self.state_name:
                             changed = True
-                        if mapped == "RUNNING" and self.running_since_dt is None and dt is not None:
-                            self.running_since_dt = dt
-                        elif mapped != "RUNNING":
-                            self.running_since_dt = None
                         self.log_status = mapped
                         self.state_code = code
-                        self.state_name = resolved_state
-                        self.last_event = f"CurrentState: {resolved_state}"
-                        if dt is not None:
-                            self.last_event_dt = dt
-                            self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+                        self.state_name = mapped_name
+                        self.last_event = f"Job({job_key}): {mapped_name}"
+                    if dt is not None:
+                        self.last_event_dt = dt
+                        self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
             except (ValueError, TypeError):
                 pass
-        return changed
+            return changed
 
-    def poll_logs(self, log_dir: Path, prod_date_str: str) -> bool:
-        files = find_logs_for_prod_day(log_dir, prod_date_str)
+        return False
+
+    def poll_log(self, log_dir: Path, prod_date_str: str) -> bool:
+        files = find_logs_for_prod_day(log_dir, prod_date_str, ext="txt")
         if not files:
             return False
 
-        latest_file = files[-1]
         changed = False
-        if self.current_file != latest_file:
-            self.current_file = latest_file
-            self.offset = 0
-
-        try:
-            size = latest_file.stat().st_size
-            if size < self.offset:
+        for path in files:
+            if self.current_file != path:
+                self.current_file = path
                 self.offset = 0
-            if size > self.offset:
-                with latest_file.open("r", encoding="utf-8", errors="replace") as fh:
+                changed = True
+            try:
+                size = path.stat().st_size
+                if size < self.offset:
+                    self.offset = 0
+                if size == self.offset:
+                    continue
+                with path.open("rb") as fh:
                     fh.seek(self.offset)
-                    for line in fh:
-                        if self._process_line(line):
-                            changed = True
-                    self.offset = fh.tell()
-        except OSError:
-            pass
+                    raw = fh.read()
+                    last_nl = raw.rfind(b"\n")
+                    if last_nl == -1:
+                        continue
+                    chunk = raw[: last_nl + 1].decode("utf-8", errors="replace")
+                    self.offset += last_nl + 1
+                for line in chunk.splitlines():
+                    if self._process_line(line):
+                        changed = True
+            except OSError:
+                continue
         return changed
 
 
 class TopwinDbReader:
-    """Reads shift-wise production count & runtime from TopwinLogger app.db (read-only)."""
+    """Queries TopwinLogger\\Data\\app.db (read-only) for shift production, runtime & CFM errors."""
 
-    def __init__(self, db_path: Path, cache_ttl_sec: float = 2.0) -> None:
+    def __init__(self, db_path: Path, logger: logging.Logger, refresh_sec: float = 5.0) -> None:
         self.db_path = db_path
-        self.cache_ttl_sec = cache_ttl_sec
+        self.logger = logger
+        self.refresh_sec = refresh_sec
         self._last_read_at: float = 0.0
         self._cached_prod_date: str = ""
-        self._cached_shifts: dict[str, dict[str, Any]] | None = None
+        self._cached_shifts: dict[str, dict[str, Any]] = self._empty_shifts()
 
     @staticmethod
-    def empty_shifts() -> dict[str, dict[str, Any]]:
+    def _empty_shifts() -> dict[str, dict[str, Any]]:
         return {
             "A": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
             "B": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
             "C": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
         }
 
+    def invalidate_cache(self) -> None:
+        self._last_read_at = 0.0
+
     def get_shift_metrics(self, prod_date_str: str) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         if (
-            self._cached_shifts is not None
-            and self._cached_prod_date == prod_date_str
-            and (now - self._last_read_at) < self.cache_ttl_sec
+            prod_date_str == self._cached_prod_date
+            and (now - self._last_read_at) < self.refresh_sec
         ):
             return self._cached_shifts
 
-        shifts = self.empty_shifts()
+        shifts = self._empty_shifts()
         if not self.db_path.exists():
             return shifts
 
@@ -370,12 +665,10 @@ class TopwinDbReader:
         except ValueError:
             return shifts
 
-        # Production day in local IST: prod_date 06:00 -> next_day 06:00
-        # Convert to UTC window with 1h margin for SQLite pre-filtering
-        start_ist = prod_dt.replace(hour=6, minute=0, second=0)
-        end_ist = start_ist + timedelta(days=1)
-        start_utc_str = (start_ist - timedelta(hours=6, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
-        end_utc_str = (end_ist - timedelta(hours=4, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        start_local = prod_dt.replace(hour=6, minute=0, second=0, tzinfo=IST_OFFSET)
+        end_local = (prod_dt + timedelta(days=1)).replace(hour=6, minute=5, second=0, tzinfo=IST_OFFSET)
+        start_utc_str = (start_local - timedelta(hours=12)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        end_utc_str = end_local.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
         uri = f"file:{self.db_path}?mode=ro"
         conn: sqlite3.Connection | None = None
@@ -383,25 +676,29 @@ class TopwinDbReader:
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
             cur = conn.cursor()
 
-            # 1. Production count from ProductionRecords
+            # 1. Production count & Side 1 (F) / Side 2 (R) CFM errors from ProductionRecords
             rows = cur.execute(
                 """
-                SELECT DateTimeInWork, DateTimeEnd, TotalGood
+                SELECT DateTimeInWork, DateTimeEnd, TotalGood, NoGoodTerminalSide1, NoGoodTerminalSide2
                 FROM ProductionRecords
                 WHERE DateTimeInWork >= ? AND DateTimeInWork <= ?
                 """,
                 (start_utc_str, end_utc_str),
             ).fetchall()
-            for dt_in_work, dt_end, total_good in rows:
+            for dt_in_work, dt_end, total_good, ng_s1, ng_s2 in rows:
                 good = int(total_good or 0)
-                if good <= 0:
+                err_f = int(ng_s1 or 0)
+                err_r = int(ng_s2 or 0)
+                if good <= 0 and err_f <= 0 and err_r <= 0:
                     continue
                 ref_dt = parse_utc_timestamp(dt_end) or parse_utc_timestamp(dt_in_work)
                 if ref_dt is None:
                     continue
                 p_date, sid = get_prod_date_and_shift(ref_dt)
                 if p_date == prod_date_str and sid in shifts:
-                    shifts[sid]["production_count"] += good
+                    shifts[sid]["production_count"] += max(0, good)
+                    shifts[sid]["cfm_error_f"] += max(0, err_f)
+                    shifts[sid]["cfm_error_r"] += max(0, err_r)
 
             # 2. Runtime from DevicePerformances (Productive is in milliseconds)
             dev_rows = cur.execute(
@@ -430,7 +727,7 @@ class TopwinDbReader:
             self._cached_shifts = shifts
             self._last_read_at = now
         except sqlite3.Error as exc:
-            print(f"[WARN] SQLite read error on {self.db_path}: {exc}", file=sys.stderr)
+            self.logger.warning("SQLite read error on %s: %s", self.db_path, exc)
         finally:
             if conn is not None:
                 conn.close()
@@ -438,8 +735,8 @@ class TopwinDbReader:
         return shifts
 
 
-def post_status(server_url: str, payload: dict[str, Any], timeout: float) -> bool:
-    """Send status JSON to the LAN server via HTTP POST."""
+def post_status(server_url: str, payload: dict[str, Any], timeout: float) -> tuple[bool, str | None]:
+    """Send status JSON to the LAN server via HTTP POST. Returns (ok, error_msg)."""
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         server_url,
@@ -449,15 +746,16 @@ def post_status(server_url: str, payload: dict[str, Any], timeout: float) -> boo
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= resp.status < 300
+            if 200 <= resp.status < 300:
+                return True, None
+            return False, f"HTTP {resp.status}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        print(f"[WARN] Failed to send status to {server_url}: {exc}", file=sys.stderr)
-        return False
+        return False, str(exc)
 
 
 def build_payload(
     cfg: dict[str, Any],
-    tracker: TopwinLogTracker,
+    tracker: KomaxHmiLogTracker | TopwinLogTracker,
     db_reader: TopwinDbReader,
     proc_running: bool,
     date_str: str,
@@ -476,8 +774,8 @@ def build_payload(
     shifts = db_reader.get_shift_metrics(date_str)
     runtime_sec = round(sum(s["runtime_seconds"] for s in shifts.values()), 1)
     prod_day_total = sum(s["production_count"] for s in shifts.values())
-
-    empty_cfm = {"error_count": 0, "wave_records": 0, "last_value": None, "last_time": None}
+    err_f_total = sum(s["cfm_error_f"] for s in shifts.values())
+    err_r_total = sum(s["cfm_error_r"] for s in shifts.values())
 
     return {
         "machine_id": cfg["machine_id"],
@@ -491,12 +789,12 @@ def build_payload(
         "runtime_formatted_today": format_duration(runtime_sec),
         "prod_date": f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}",
         "shifts": shifts,
-        "cfm_f": dict(empty_cfm),
-        "cfm_r": dict(empty_cfm),
-        "cfm_error_total_today": 0,
+        "cfm_f": {"error_count": err_f_total, "wave_records": 0, "last_value": None, "last_time": None},
+        "cfm_r": {"error_count": err_r_total, "wave_records": 0, "last_value": None, "last_time": None},
+        "cfm_error_total_today": err_f_total + err_r_total,
         "process_running": proc_running,
-        "cfm_connected": False,
-        "last_crimp_at": tracker.last_heartbeat_at,
+        "cfm_connected": effective_status != "POWER_OFF",
+        "last_crimp_at": tracker.last_crimp_at or tracker.last_heartbeat_at,
         "last_heartbeat_at": tracker.last_heartbeat_at,
         "last_event": tracker.last_event,
         "log_file": tracker.current_file.name if tracker.current_file else None,
@@ -505,69 +803,226 @@ def build_payload(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Production PC TopwinLogger (G_448) status agent")
+    parser = argparse.ArgumentParser(description="Production PC Komax G_448 status agent")
     parser.add_argument(
         "--config",
-        default=str(Path(__file__).with_name("config.json")),
+        default=str(BASE_DIR / "config.json"),
         help="Path to config.json",
     )
     parser.add_argument(
-        "--once",
-        action="store_true",
-        help="Read current logs & app.db, send once, and exit",
+        "--date",
+        default=None,
+        help="Override YYYYMMDD date (useful for testing against archived logs/DB)",
+    )
+    parser.add_argument("--once", action="store_true", help="Read current logs & app.db, send once, and exit")
+    parser.add_argument(
+        "--crash-after",
+        type=float,
+        default=None,
+        help="Simulated crash with exit code 1 after N seconds (for service recovery testing).",
+    )
+    parser.add_argument(
+        "--hang-after",
+        type=float,
+        default=None,
+        help="Stop ticking after N seconds while staying alive (for watchdog testing).",
     )
     args = parser.parse_args()
 
-    cfg = load_config(Path(args.config))
-    log_dir = Path(cfg["log_dir"])
+    logger = setup_logging()
+    register_signals()
+
+    py_ver = " ".join(sys.version.splitlines())
+    logger.info(
+        "Startup | version=%s | pid=%d | exe=%s | python=%s | cwd=%s | user=%s | console=%s",
+        VERSION,
+        os.getpid(),
+        sys.executable,
+        py_ver,
+        os.getcwd(),
+        getpass.getuser(),
+        has_console(),
+    )
+
+    if not check_dependencies(logger):
+        return 1
+
+    if not acquire_lock(logger):
+        return 1
+
+    check_previous_run(logger)
+
+    try:
+        cfg = load_config(Path(args.config))
+    except (OSError, ValueError) as exc:
+        logger.critical("Fatal config error: %s", exc)
+        if LOCK_FILE.exists():
+            try:
+                if LOCK_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    LOCK_FILE.unlink()
+            except OSError:
+                pass
+        return 1
+
+    hmi_log_dir = Path(cfg["hmi_log_dir"]) if cfg.get("hmi_log_dir") else None
+    log_dir = Path(cfg["log_dir"]) if cfg.get("log_dir") else None
     db_path = Path(cfg["db_path"])
     server_url = cfg["server_url"]
     process_name = cfg.get("process_name", "")
-    poll_sec = float(cfg.get("poll_interval_sec", 1.0))
-    heartbeat_sec = float(cfg.get("heartbeat_interval_sec", 2.0))
-    timeout_sec = float(cfg.get("request_timeout_sec", 3.0))
+    poll_sec = max(0.2, float(cfg.get("poll_interval_sec", 1.0)))
+    heartbeat_sec = max(0.5, float(cfg.get("heartbeat_interval_sec", 2.0)))
+    timeout_sec = max(1.0, float(cfg.get("request_timeout_sec", 3.0)))
+    watchdog_sec = max(30.0, float(cfg.get("watchdog_minutes", DEFAULT_WATCHDOG_MINUTES)) * 60.0)
+    gap_threshold_sec = max(3.0 * poll_sec, 10.0)
 
-    tracker = TopwinLogTracker()
-    db_reader = TopwinDbReader(db_path, cache_ttl_sec=max(1.0, heartbeat_sec))
-
-    print(
-        f"Starting G_448 TopwinLogger agent for {cfg['machine_id']} "
-        f"(logs={log_dir}, db={db_path}) -> {server_url}",
-        flush=True,
-    )
+    hmi_tracker = KomaxHmiLogTracker()
+    tw_tracker = TopwinLogTracker()
+    db_reader = TopwinDbReader(db_path, logger, refresh_sec=float(cfg.get("db_refresh_sec", 5.0)))
 
     last_sent_at = 0.0
+    last_hb_file_wall = 0.0
     last_effective_status: str | None = None
+    network_ok: bool | None = None
+    backoff_sec = BACKOFF_MIN_SEC
+    next_retry_mono = 0.0
 
-    while True:
-        prod_date_str, _ = get_prod_date_and_shift(datetime.now())
-        state_changed = tracker.poll_logs(log_dir, prod_date_str)
-        proc_running = is_process_running(process_name)
-        payload = build_payload(cfg, tracker, db_reader, proc_running, prod_date_str)
+    start_wall = time.time()
+    last_progress_mono = time.monotonic()
+    last_sleep_end_wall: float | None = None
+    tick = 0
+    hanging = False
 
-        now = time.monotonic()
-        status_flipped = payload["status"] != last_effective_status
+    def watchdog_loop() -> None:
+        while not stop_event.wait(10.0):
+            stalled = time.monotonic() - last_progress_mono
+            if stalled > watchdog_sec:
+                logger.critical(
+                    "Watchdog timeout: no main loop progress for %.1fs (limit %.1fs); exiting for restart",
+                    stalled,
+                    watchdog_sec,
+                )
+                os._exit(1)
 
-        if state_changed or status_flipped or (now - last_sent_at >= heartbeat_sec):
-            ok = post_status(server_url, payload, timeout_sec)
-            last_sent_at = now
-            tag = "OK" if ok else "SEND FAILED"
-            print(
-                f"[{payload['timestamp']}] {payload['machine_id']} -> "
-                f"{payload['status']} ({payload['state_name']}) | "
-                f"Prod={payload['production_count_today']} "
-                f"pcs/hr={payload['pcs_per_hr']} "
-                f"Run={payload['runtime_formatted_today']} [{tag}]",
-                flush=True,
-            )
-            if ok:
-                last_effective_status = payload["status"]
+    wd_thread = threading.Thread(target=watchdog_loop, name="watchdog", daemon=True)
+    wd_thread.start()
 
-        if args.once:
-            break
-        time.sleep(poll_sec)
+    logger.info(
+        "Configured machine_id=%s | server_url=%s | hmi_log_dir=%s | log_dir=%s | db_path=%s",
+        cfg["machine_id"],
+        server_url,
+        hmi_log_dir,
+        log_dir,
+        db_path,
+    )
 
-    return 0
+    try:
+        while not stop_event.is_set():
+            now_wall = time.time()
+            uptime = now_wall - start_wall
+
+            if args.crash_after is not None and uptime >= args.crash_after:
+                logger.error("Simulated crash triggered after %.1fs (--crash-after)", uptime)
+                return 1
+
+            if args.hang_after is not None and uptime >= args.hang_after and not hanging:
+                hanging = True
+                logger.warning("Simulated hang triggered after %.1fs (--hang-after); stopping ticks", uptime)
+
+            if not hanging:
+                try:
+                    tick += 1
+                    if last_sleep_end_wall is not None:
+                        gap = now_wall - last_sleep_end_wall
+                        if gap > gap_threshold_sec:
+                            logger.warning(
+                                "Gap detected: %.1fs since last tick (possible sleep/hibernate/freeze)",
+                                gap,
+                            )
+                            last_sent_at = 0.0
+                            next_retry_mono = 0.0
+                            backoff_sec = BACKOFF_MIN_SEC
+                            db_reader.invalidate_cache()
+
+                    date_str = args.date or get_prod_date_and_shift(datetime.now())[0]
+
+                    active_tracker: KomaxHmiLogTracker | TopwinLogTracker = tw_tracker
+                    state_changed = False
+                    if hmi_log_dir is not None and hmi_log_dir.exists():
+                        hmi_changed = hmi_tracker.poll_log(hmi_log_dir, date_str)
+                        if hmi_tracker.current_file is not None:
+                            active_tracker = hmi_tracker
+                            state_changed = hmi_changed
+                    if active_tracker is tw_tracker and log_dir is not None:
+                        state_changed = tw_tracker.poll_log(log_dir, date_str)
+
+                    proc_running = is_process_running(process_name)
+                    payload = build_payload(cfg, active_tracker, db_reader, proc_running, date_str)
+
+                    now_mono = time.monotonic()
+                    status_flipped = payload["status"] != last_effective_status
+                    should_send = state_changed or status_flipped or (now_mono - last_sent_at >= heartbeat_sec)
+
+                    if should_send and now_mono >= next_retry_mono:
+                        ok, err_msg = post_status(server_url, payload, timeout_sec)
+                        last_sent_at = now_mono
+                        if ok:
+                            if network_ok is not True:
+                                logger.info("network OK (%s)", server_url)
+                                network_ok = True
+                            backoff_sec = BACKOFF_MIN_SEC
+                            next_retry_mono = 0.0
+                            if state_changed or status_flipped or tick == 1:
+                                logger.info(
+                                    "%s -> %s (%s) | Prod=%s pcs/hr=%s Run=%s Err(F/R)=%s/%s",
+                                    payload["machine_id"],
+                                    payload["status"],
+                                    payload["state_name"],
+                                    payload["production_count_today"],
+                                    payload["pcs_per_hr"],
+                                    payload["runtime_formatted_today"],
+                                    payload["cfm_f"]["error_count"],
+                                    payload["cfm_r"]["error_count"],
+                                )
+                            last_effective_status = payload["status"]
+                        else:
+                            if network_ok is not False:
+                                logger.warning("network DOWN (%s): %s", server_url, err_msg)
+                                network_ok = False
+                            jitter = random.uniform(0.8, 1.2)
+                            wait_s = min(BACKOFF_MAX_SEC, backoff_sec * jitter)
+                            next_retry_mono = now_mono + wait_s
+                            backoff_sec = min(BACKOFF_MAX_SEC, backoff_sec * 2.0)
+
+                    if now_wall - last_hb_file_wall >= HEARTBEAT_FILE_INTERVAL_SEC or tick == 1:
+                        last_hb_file_wall = now_wall
+                        HEARTBEAT_FILE.write_text(
+                            f"{now_str()} | tick={tick} | status={payload['status']} | prod={payload['production_count_today']} | cfm={payload['cfm_error_total_today']}\n",
+                            encoding="utf-8",
+                        )
+
+                    last_progress_mono = time.monotonic()
+                except Exception:
+                    logger.exception("Unhandled error in main loop iteration")
+                    last_progress_mono = time.monotonic()
+
+            if args.once:
+                break
+
+            last_sleep_end_wall = time.time()
+            stop_event.wait(poll_sec)
+
+        if stop_event.is_set():
+            logger.info("Shutdown signal received")
+            LAST_EXIT_FILE.write_text(f"clean_shutdown | {now_str()}\n", encoding="utf-8")
+            logger.info("Stopped cleanly")
+        return 0
+    finally:
+        if LOCK_FILE.exists():
+            try:
+                if LOCK_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    LOCK_FILE.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
