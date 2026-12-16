@@ -225,9 +225,11 @@ def load_config(config_path: Path) -> dict[str, Any]:
         cfg = json.load(fh)
     if not isinstance(cfg, dict):
         raise ValueError(f"Config must be a JSON object: {resolved}")
-    missing = [k for k in ("machine_id", "server_url", "db_path") if not str(cfg.get(k) or "").strip()]
+    missing = [k for k in ("machine_id", "server_url") if not str(cfg.get(k) or "").strip()]
     if missing:
         raise ValueError(f"Missing required config key(s): {', '.join(missing)}")
+    if not str(cfg.get("hmi_log_dir") or "").strip() and not str(cfg.get("log_dir") or "").strip():
+        raise ValueError("Missing log directory: set 'hmi_log_dir' or 'log_dir' in config.json")
     return cfg
 
 
@@ -312,8 +314,30 @@ def parse_log_timestamp(ts_str: str) -> datetime | None:
         return None
 
 
+def _add_runtime_interval(
+    shift_totals: dict[str, dict[str, Any]],
+    target_prod_date: str,
+    start_dt: datetime,
+    end_dt: datetime,
+) -> None:
+    """Split [start_dt, end_dt] across shift boundaries into target_prod_date."""
+    if end_dt <= start_dt:
+        return
+    base = datetime.strptime(target_prod_date, "%Y%m%d")
+    windows = [
+        ("A", base.replace(hour=6, minute=0, second=0, microsecond=0), base.replace(hour=14, minute=30, second=0, microsecond=0)),
+        ("B", base.replace(hour=14, minute=30, second=0, microsecond=0), base.replace(hour=23, minute=0, second=0, microsecond=0)),
+        ("C", base.replace(hour=23, minute=0, second=0, microsecond=0), (base + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0)),
+    ]
+    for sid, w_start, w_end in windows:
+        s = max(start_dt, w_start)
+        e = min(end_dt, w_end)
+        if e > s:
+            shift_totals[sid]["runtime_seconds"] += (e - s).total_seconds()
+
+
 def find_logs_for_prod_day(log_dir: Path, prod_date_str: str, ext: str = "txt") -> list[Path]:
-    """Return LogOutputYYYYMMDD.<ext> files covering prod_date_str (06:00->06:00)."""
+    """Return LogOutputYYYYMMDD*.<ext> files covering prod_date_str (06:00->06:00)."""
     if not log_dir.exists():
         return []
     try:
@@ -323,9 +347,8 @@ def find_logs_for_prod_day(log_dir: Path, prod_date_str: str, ext: str = "txt") 
     next_day_str = (prod_dt + timedelta(days=1)).strftime("%Y%m%d")
     files: list[Path] = []
     for d in (prod_date_str, next_day_str):
-        p = log_dir / f"LogOutput{d}.{ext}"
-        if p.exists():
-            files.append(p)
+        matches = sorted(Path(p) for p in glob.glob(str(log_dir / f"LogOutput{d}*.{ext}")))
+        files.extend(matches)
     if not files:
         candidates = sorted(Path(p) for p in glob.glob(str(log_dir / f"LogOutput*.{ext}")))
         if candidates:
@@ -334,11 +357,12 @@ def find_logs_for_prod_day(log_dir: Path, prod_date_str: str, ext: str = "txt") 
 
 
 class KomaxHmiLogTracker:
-    """Tails KomaxHMI\\Log\\LogOutputYYYYMMDD.jsonl for real-time machine state & rate."""
+    """Tails KomaxHMI\\Log\\LogOutputYYYYMMDD*.jsonl for state, rate & fallback shift metrics."""
 
     def __init__(self) -> None:
+        self.current_date: str = ""
         self.current_file: Path | None = None
-        self.offset: int = 0
+        self.file_offsets: dict[Path, int] = {}
         self.log_status: str = "IDLE"
         self.state_code: int = 2
         self.state_name: str = "Ready"
@@ -348,12 +372,47 @@ class KomaxHmiLogTracker:
         self.last_heartbeat_at: str | None = None
         self.last_crimp_at: str | None = None
         self._crimp_times: deque[datetime] = deque()
+        self.run_started_at: datetime | None = None
+        self.shift_totals: dict[str, dict[str, Any]] = {
+            "A": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
+            "B": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
+            "C": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
+        }
 
     def _prune_crimps(self, now_dt: datetime | None = None) -> None:
         cutoff = (now_dt or datetime.now()) - timedelta(hours=1)
         while self._crimp_times and self._crimp_times[0] < cutoff:
             self._crimp_times.popleft()
         self.pcs_per_hr = len(self._crimp_times)
+
+    def _update_runtime(self, prev_status: str, new_status: str, dt: datetime | None) -> None:
+        if prev_status == new_status or dt is None:
+            return
+        if prev_status == "RUNNING" and self.run_started_at is not None:
+            if dt > self.run_started_at and self.current_date:
+                _add_runtime_interval(self.shift_totals, self.current_date, self.run_started_at, dt)
+            self.run_started_at = None
+        if new_status == "RUNNING":
+            self.run_started_at = dt
+
+    def get_shift_metrics(self, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+        snapshot = {
+            sid: {
+                "production_count": int(vals["production_count"]),
+                "runtime_seconds": float(vals["runtime_seconds"]),
+                "cfm_error_f": int(vals["cfm_error_f"]),
+                "cfm_error_r": int(vals["cfm_error_r"]),
+            }
+            for sid, vals in self.shift_totals.items()
+        }
+        if self.log_status == "RUNNING" and self.run_started_at is not None and self.current_date:
+            base = datetime.strptime(self.current_date, "%Y%m%d")
+            prod_day_end = (base + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0)
+            ref = min(now or datetime.now(), prod_day_end)
+            _add_runtime_interval(snapshot, self.current_date, self.run_started_at, ref)
+        for sid in snapshot:
+            snapshot[sid]["runtime_seconds"] = round(snapshot[sid]["runtime_seconds"], 1)
+        return snapshot
 
     def _process_line(self, line: str) -> bool:
         line = line.strip()
@@ -368,6 +427,7 @@ class KomaxHmiLogTracker:
         cls = props.get("ClassName", "")
         ts_raw = obj.get("Timestamp", "")
         dt = parse_log_timestamp(ts_raw) if ts_raw else None
+        prev_status = self.log_status
         changed = False
 
         if cls == "ChangeMachineStateQueueItemCommand":
@@ -389,6 +449,7 @@ class KomaxHmiLogTracker:
             if dt is not None:
                 self.last_event_dt = dt
                 self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+            self._update_runtime(prev_status, self.log_status, dt)
             return changed
 
         if cls == "MachineStateProvider" and props.get("0") == "UpdateRunningState":
@@ -406,6 +467,7 @@ class KomaxHmiLogTracker:
                 if dt is not None:
                     self.last_event_dt = dt
                     self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+                self._update_runtime(prev_status, self.log_status, dt)
             return changed
 
         if cls == "DepositBundleCommand" and props.get("0") == "DepositLeadsetAsync":
@@ -413,9 +475,14 @@ class KomaxHmiLogTracker:
             if dt is not None:
                 self.last_crimp_at = dt.isoformat(timespec="milliseconds")
                 self.last_heartbeat_at = self.last_crimp_at
-                if is_good is True:
-                    self._crimp_times.append(dt)
-                    self._prune_crimps(dt)
+                ev_prod, ev_shift = get_prod_date_and_shift(dt)
+                if not self.current_date or ev_prod == self.current_date:
+                    if is_good is True:
+                        self.shift_totals[ev_shift]["production_count"] += 1
+                        self._crimp_times.append(dt)
+                        self._prune_crimps(dt)
+                    elif is_good is False:
+                        self.shift_totals[ev_shift]["cfm_error_r"] += 1
             return False
 
         if cls == "ErrorQueueItemCommand":
@@ -428,41 +495,66 @@ class KomaxHmiLogTracker:
 
         return False
 
+    def _load_today_history(self, log_dir: Path, prod_date_str: str) -> None:
+        self.current_date = prod_date_str
+        self.file_offsets.clear()
+        self.run_started_at = None
+        self._crimp_times.clear()
+        self.shift_totals = {
+            "A": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
+            "B": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
+            "C": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
+        }
+        files = find_logs_for_prod_day(log_dir, prod_date_str, ext="jsonl")
+        for path in files:
+            try:
+                with path.open("rb") as fh:
+                    raw = fh.read()
+                    last_nl = raw.rfind(b"\n")
+                    if last_nl == -1:
+                        continue
+                    chunk = raw[: last_nl + 1].decode("utf-8", errors="replace")
+                    self.file_offsets[path] = last_nl + 1
+                self.current_file = path
+                for line in chunk.splitlines():
+                    self._process_line(line)
+            except OSError:
+                continue
+        self._prune_crimps()
+
     def poll_log(self, log_dir: Path, prod_date_str: str) -> bool:
+        if self.current_date != prod_date_str:
+            self._load_today_history(log_dir, prod_date_str)
+            return self.current_file is not None
+
         files = find_logs_for_prod_day(log_dir, prod_date_str, ext="jsonl")
         if not files:
             return False
 
         changed = False
-        target = files[-1]
-        if self.current_file != target:
-            self.current_file = target
-            self.offset = 0
-            changed = True
-
-        try:
-            size = target.stat().st_size
-            if size < self.offset:
-                self.offset = 0
-            if size == self.offset:
-                self._prune_crimps()
-                return changed
-
-            with target.open("rb") as fh:
-                fh.seek(self.offset)
-                raw = fh.read()
-                last_nl = raw.rfind(b"\n")
-                if last_nl == -1:
-                    return changed
-                chunk = raw[: last_nl + 1].decode("utf-8", errors="replace")
-                self.offset += last_nl + 1
-
-            for line in chunk.splitlines():
-                if self._process_line(line):
-                    changed = True
-            self._prune_crimps()
-        except OSError:
-            pass
+        for path in files:
+            prev_offset = self.file_offsets.get(path, 0)
+            try:
+                size = path.stat().st_size
+                if size < prev_offset:
+                    prev_offset = 0
+                if size == prev_offset:
+                    continue
+                with path.open("rb") as fh:
+                    fh.seek(prev_offset)
+                    raw = fh.read()
+                    last_nl = raw.rfind(b"\n")
+                    if last_nl == -1:
+                        continue
+                    chunk = raw[: last_nl + 1].decode("utf-8", errors="replace")
+                    self.file_offsets[path] = prev_offset + last_nl + 1
+                self.current_file = path
+                for line in chunk.splitlines():
+                    if self._process_line(line):
+                        changed = True
+            except OSError:
+                continue
+        self._prune_crimps()
         return changed
 
 
@@ -771,7 +863,12 @@ def build_payload(
         state_code = tracker.state_code
         state_name = tracker.state_name
 
-    shifts = db_reader.get_shift_metrics(date_str)
+    if db_reader is not None and db_reader.db_path.exists():
+        shifts = db_reader.get_shift_metrics(date_str)
+    elif isinstance(tracker, KomaxHmiLogTracker):
+        shifts = tracker.get_shift_metrics()
+    else:
+        shifts = TopwinDbReader._empty_shifts()
     runtime_sec = round(sum(s["runtime_seconds"] for s in shifts.values()), 1)
     prod_day_total = sum(s["production_count"] for s in shifts.values())
     err_f_total = sum(s["cfm_error_f"] for s in shifts.values())
@@ -866,7 +963,7 @@ def main() -> int:
 
     hmi_log_dir = Path(cfg["hmi_log_dir"]) if cfg.get("hmi_log_dir") else None
     log_dir = Path(cfg["log_dir"]) if cfg.get("log_dir") else None
-    db_path = Path(cfg["db_path"])
+    db_path = Path(cfg["db_path"]) if cfg.get("db_path") else None
     server_url = cfg["server_url"]
     process_name = cfg.get("process_name", "")
     poll_sec = max(0.2, float(cfg.get("poll_interval_sec", 1.0)))
@@ -877,7 +974,11 @@ def main() -> int:
 
     hmi_tracker = KomaxHmiLogTracker()
     tw_tracker = TopwinLogTracker()
-    db_reader = TopwinDbReader(db_path, logger, refresh_sec=float(cfg.get("db_refresh_sec", 5.0)))
+    db_reader = (
+        TopwinDbReader(db_path, logger, refresh_sec=float(cfg.get("db_refresh_sec", 5.0)))
+        if db_path is not None
+        else None
+    )
 
     last_sent_at = 0.0
     last_hb_file_wall = 0.0
@@ -941,7 +1042,8 @@ def main() -> int:
                             last_sent_at = 0.0
                             next_retry_mono = 0.0
                             backoff_sec = BACKOFF_MIN_SEC
-                            db_reader.invalidate_cache()
+                            if db_reader is not None:
+                                db_reader.invalidate_cache()
 
                     date_str = args.date or get_prod_date_and_shift(datetime.now())[0]
 
