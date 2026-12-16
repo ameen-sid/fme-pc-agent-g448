@@ -68,6 +68,12 @@ JOB_JSON_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+([+-]\d{2}:\d{2}).*?(?:AddOrUpdateJobPerformanceRecord-jobList|AddJobWorkflowPerformanceRecord-_jobWorkflowStateMachineList|EndCurrentWorkflowStep-_jobStateMachineList|EndUpdateJobPerformanceRecord-endList):\s*(\[.*\])\s*$"
 )
 HMI_RUNNING_STATE_RE = re.compile(r"RunningState=([A-Za-z]+)")
+HMI_TXT_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\s+\[\d+\]\s+\w+\s+.*?\s+-\s+(.*)$")
+HMI_TXT_STATE_RE = re.compile(
+    r"ChangeMachineStateQueueItemCommand:\s*ExecuteAsync\s*\(RunningState='([^']*)'\s+PowerState='([^']*)'\s+Reason='([^']*)'"
+)
+HMI_TXT_DEPOSIT_RE = re.compile(r"DepositBundleCommand:\s*DepositLeadsetAsync\b.*\bgood='(True|False)'")
+HMI_TXT_ERROR_RE = re.compile(r"ErrorQueueItemCommand:\s*ExecuteAsync\s*\(.*?Message='([^']*)'")
 
 DEVICE_STATE_MAP: dict[str, tuple[int, str]] = {
     "Running": (4, "RUNNING"),
@@ -336,6 +342,34 @@ def _add_runtime_interval(
             shift_totals[sid]["runtime_seconds"] += (e - s).total_seconds()
 
 
+def find_hmi_logs_for_prod_day(log_dir: Path, prod_date_str: str) -> list[Path]:
+    """Return KomaxHMI .jsonl logs if present, else plain-text LogOutput(.YYYY-MM-DD).txt logs."""
+    jsonl_files = find_logs_for_prod_day(log_dir, prod_date_str, ext="jsonl")
+    if jsonl_files:
+        return jsonl_files
+    if not log_dir.exists():
+        return []
+    try:
+        prod_dt = datetime.strptime(prod_date_str, "%Y%m%d")
+    except ValueError:
+        return []
+    prev_iso = (prod_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+    curr_iso = prod_dt.strftime("%Y-%m-%d")
+    next_iso = (prod_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    files: list[Path] = []
+    for iso_d in (prev_iso, curr_iso, next_iso):
+        matches = sorted(
+            (Path(p) for p in glob.glob(str(log_dir / f"LogOutput.{iso_d}*.txt"))),
+            key=lambda p: p.stat().st_mtime,
+        )
+        files.extend(matches)
+    active = log_dir / "LogOutput.txt"
+    if active.exists():
+        files.append(active)
+    return files
+
+
 def find_logs_for_prod_day(log_dir: Path, prod_date_str: str, ext: str = "txt") -> list[Path]:
     """Return LogOutputYYYYMMDD*.<ext> files covering prod_date_str (06:00->06:00)."""
     if not log_dir.exists():
@@ -414,10 +448,85 @@ class KomaxHmiLogTracker:
             snapshot[sid]["runtime_seconds"] = round(snapshot[sid]["runtime_seconds"], 1)
         return snapshot
 
+    def _apply_hmi_state(
+        self,
+        running_state: str,
+        power_state: str,
+        reason: str | None,
+        dt: datetime | None,
+        source: str = "HMI State",
+    ) -> bool:
+        prev_status = self.log_status
+        changed = False
+        if power_state in ("Off", "PowerOff", "Shutdown"):
+            code, mapped = (1, "POWER_OFF")
+            s_name = power_state
+        else:
+            code, mapped = DEVICE_STATE_MAP.get(running_state, (2, "IDLE"))
+            s_name = running_state or "Ready"
+        if mapped != self.log_status or s_name != self.state_name:
+            changed = True
+        self.log_status = mapped
+        self.state_code = code
+        self.state_name = s_name
+        self.last_event = f"{source}: {s_name}" + (f" ({reason})" if reason else "")
+        if dt is not None:
+            self.last_event_dt = dt
+            self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+        self._update_runtime(prev_status, self.log_status, dt)
+        return changed
+
+    def _record_deposit(self, is_good: bool | None, dt: datetime | None) -> None:
+        if dt is None:
+            return
+        self.last_crimp_at = dt.isoformat(timespec="milliseconds")
+        self.last_heartbeat_at = self.last_crimp_at
+        ev_prod, ev_shift = get_prod_date_and_shift(dt)
+        if not self.current_date or ev_prod == self.current_date:
+            if is_good is True:
+                self.shift_totals[ev_shift]["production_count"] += 1
+                self._crimp_times.append(dt)
+                self._prune_crimps(dt)
+            elif is_good is False:
+                self.shift_totals[ev_shift]["cfm_error_r"] += 1
+
+    def _process_txt_line(self, line: str) -> bool:
+        m_line = HMI_TXT_LINE_RE.match(line)
+        if not m_line:
+            return False
+        ts_raw, body = m_line.groups()
+        # KomaxHMI LogOutput.txt timestamps are UTC; convert to IST (+05:30)
+        dt = parse_utc_timestamp(ts_raw.replace(",", "."))
+        if dt is None:
+            return False
+
+        m_st = HMI_TXT_STATE_RE.search(body)
+        if m_st:
+            return self._apply_hmi_state(m_st.group(1), m_st.group(2), m_st.group(3) or None, dt)
+
+        if "MachineStateProvider: UpdateRunningState" in body:
+            m_rs = HMI_RUNNING_STATE_RE.search(body)
+            if m_rs:
+                return self._apply_hmi_state(m_rs.group(1), "", None, dt, source="MachineStateProvider")
+            return False
+
+        m_dep = HMI_TXT_DEPOSIT_RE.search(body)
+        if m_dep:
+            self._record_deposit(m_dep.group(1) == "True", dt)
+            return False
+
+        m_err = HMI_TXT_ERROR_RE.search(body)
+        if m_err:
+            self.last_event = f"Error: {m_err.group(1)}"
+            self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+        return False
+
     def _process_line(self, line: str) -> bool:
         line = line.strip()
         if not line:
             return False
+        if not line.startswith("{"):
+            return self._process_txt_line(line)
         try:
             obj = json.loads(line)
         except ValueError:
@@ -427,62 +536,24 @@ class KomaxHmiLogTracker:
         cls = props.get("ClassName", "")
         ts_raw = obj.get("Timestamp", "")
         dt = parse_log_timestamp(ts_raw) if ts_raw else None
-        prev_status = self.log_status
-        changed = False
 
         if cls == "ChangeMachineStateQueueItemCommand":
-            running_state = str(props.get("1") or "").strip()
-            power_state = str(props.get("2") or "").strip()
-            reason = props.get("3")
-            if power_state in ("Off", "PowerOff", "Shutdown"):
-                code, mapped = (1, "POWER_OFF")
-                s_name = power_state
-            else:
-                code, mapped = DEVICE_STATE_MAP.get(running_state, (2, "IDLE"))
-                s_name = running_state or "Ready"
-            if mapped != self.log_status or s_name != self.state_name:
-                changed = True
-            self.log_status = mapped
-            self.state_code = code
-            self.state_name = s_name
-            self.last_event = f"HMI State: {s_name}" + (f" ({reason})" if reason else "")
-            if dt is not None:
-                self.last_event_dt = dt
-                self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
-            self._update_runtime(prev_status, self.log_status, dt)
-            return changed
+            return self._apply_hmi_state(
+                str(props.get("1") or "").strip(),
+                str(props.get("2") or "").strip(),
+                props.get("3"),
+                dt,
+            )
 
         if cls == "MachineStateProvider" and props.get("0") == "UpdateRunningState":
             cur = str(props.get("2") or "")
             m = HMI_RUNNING_STATE_RE.search(cur)
             if m:
-                running_state = m.group(1)
-                code, mapped = DEVICE_STATE_MAP.get(running_state, (2, "IDLE"))
-                if mapped != self.log_status or running_state != self.state_name:
-                    changed = True
-                self.log_status = mapped
-                self.state_code = code
-                self.state_name = running_state
-                self.last_event = f"MachineStateProvider: {running_state}"
-                if dt is not None:
-                    self.last_event_dt = dt
-                    self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
-                self._update_runtime(prev_status, self.log_status, dt)
-            return changed
+                return self._apply_hmi_state(m.group(1), "", None, dt, source="MachineStateProvider")
+            return False
 
         if cls == "DepositBundleCommand" and props.get("0") == "DepositLeadsetAsync":
-            is_good = props.get("5")
-            if dt is not None:
-                self.last_crimp_at = dt.isoformat(timespec="milliseconds")
-                self.last_heartbeat_at = self.last_crimp_at
-                ev_prod, ev_shift = get_prod_date_and_shift(dt)
-                if not self.current_date or ev_prod == self.current_date:
-                    if is_good is True:
-                        self.shift_totals[ev_shift]["production_count"] += 1
-                        self._crimp_times.append(dt)
-                        self._prune_crimps(dt)
-                    elif is_good is False:
-                        self.shift_totals[ev_shift]["cfm_error_r"] += 1
+            self._record_deposit(props.get("5"), dt)
             return False
 
         if cls == "ErrorQueueItemCommand":
@@ -505,7 +576,7 @@ class KomaxHmiLogTracker:
             "B": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
             "C": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
         }
-        files = find_logs_for_prod_day(log_dir, prod_date_str, ext="jsonl")
+        files = find_hmi_logs_for_prod_day(log_dir, prod_date_str)
         for path in files:
             try:
                 with path.open("rb") as fh:
@@ -527,7 +598,7 @@ class KomaxHmiLogTracker:
             self._load_today_history(log_dir, prod_date_str)
             return self.current_file is not None
 
-        files = find_logs_for_prod_day(log_dir, prod_date_str, ext="jsonl")
+        files = find_hmi_logs_for_prod_day(log_dir, prod_date_str)
         if not files:
             return False
 
