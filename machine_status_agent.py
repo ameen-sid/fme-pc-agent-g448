@@ -896,13 +896,23 @@ class TopwinDbReader:
                 """,
                 (start_utc_str, end_utc_str),
             ).fetchall()
+            now_local = datetime.now()
+            curr_prod_date = get_prod_date_and_shift(now_local)[0]
             for dt_in_work, dt_end, total_good, ng_s1, ng_s2 in rows:
                 good = int(total_good or 0)
                 err_f = int(ng_s1 or 0)
                 err_r = int(ng_s2 or 0)
                 if good <= 0 and err_f <= 0 and err_r <= 0:
                     continue
-                ref_dt = parse_utc_timestamp(dt_end) or parse_utc_timestamp(dt_in_work)
+                end_dt = parse_utc_timestamp(dt_end)
+                in_dt = parse_utc_timestamp(dt_in_work)
+                if end_dt is not None:
+                    ref_dt = end_dt
+                elif in_dt is not None and curr_prod_date == prod_date_str:
+                    # Open/running batch without DateTimeEnd yet: attribute live output to current shift
+                    ref_dt = now_local
+                else:
+                    ref_dt = in_dt
                 if ref_dt is None:
                     continue
                 p_date, sid = get_prod_date_and_shift(ref_dt)
