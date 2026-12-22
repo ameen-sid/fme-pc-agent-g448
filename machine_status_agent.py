@@ -583,6 +583,7 @@ class KomaxHmiLogTracker:
                     raw = fh.read()
                     last_nl = raw.rfind(b"\n")
                     if last_nl == -1:
+                        self.file_offsets[path] = 0
                         continue
                     chunk = raw[: last_nl + 1].decode("utf-8", errors="replace")
                     self.file_offsets[path] = last_nl + 1
@@ -602,13 +603,27 @@ class KomaxHmiLogTracker:
         if not files:
             return False
 
+        # If a new/rotated log file appeared or an active file shrank (log rotation),
+        # rebuild from scratch so rotated entries are never double-counted.
+        needs_reload = any(p not in self.file_offsets for p in files)
+        if not needs_reload:
+            for path in files:
+                try:
+                    if path.stat().st_size < self.file_offsets.get(path, 0):
+                        needs_reload = True
+                        break
+                except OSError:
+                    continue
+        if needs_reload:
+            prev_status = self.log_status
+            self._load_today_history(log_dir, prod_date_str)
+            return self.log_status != prev_status
+
         changed = False
         for path in files:
             prev_offset = self.file_offsets.get(path, 0)
             try:
                 size = path.stat().st_size
-                if size < prev_offset:
-                    prev_offset = 0
                 if size == prev_offset:
                     continue
                 with path.open("rb") as fh:
