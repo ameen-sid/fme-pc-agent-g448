@@ -110,6 +110,39 @@ def has_console() -> bool:
         return False
 
 
+def open_shared_read(path: Path):
+    """Open a file for binary reading with FILE_SHARE_READ|WRITE|DELETE on Windows.
+
+    Prevents blocking KomaxHMI / TopwinLogger when they rename, rotate, or replace
+    active log files on startup or login.
+    """
+    if os.name == "nt":
+        try:
+            import msvcrt
+            GENERIC_READ = 0x80000000
+            FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+            OPEN_EXISTING = 3
+            FILE_ATTRIBUTE_NORMAL = 0x00000080
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            handle = kernel32.CreateFileW(
+                str(path),
+                GENERIC_READ,
+                FILE_SHARE_ALL,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle is not None and handle != INVALID_HANDLE_VALUE:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+                return os.fdopen(fd, "rb")
+        except OSError:
+            pass
+    return path.open("rb")
+
+
 def is_pid_alive(pid: int) -> bool:
     """Check whether a Windows process with the given PID is currently running."""
     if pid <= 0 or pid == os.getpid():
@@ -579,7 +612,7 @@ class KomaxHmiLogTracker:
         files = find_hmi_logs_for_prod_day(log_dir, prod_date_str)
         for path in files:
             try:
-                with path.open("rb") as fh:
+                with open_shared_read(path) as fh:
                     raw = fh.read()
                     last_nl = raw.rfind(b"\n")
                     if last_nl == -1:
@@ -626,7 +659,7 @@ class KomaxHmiLogTracker:
                 size = path.stat().st_size
                 if size == prev_offset:
                     continue
-                with path.open("rb") as fh:
+                with open_shared_read(path) as fh:
                     fh.seek(prev_offset)
                     raw = fh.read()
                     last_nl = raw.rfind(b"\n")
@@ -788,7 +821,7 @@ class TopwinLogTracker:
                     self.offset = 0
                 if size == self.offset:
                     continue
-                with path.open("rb") as fh:
+                with open_shared_read(path) as fh:
                     fh.seek(self.offset)
                     raw = fh.read()
                     last_nl = raw.rfind(b"\n")
