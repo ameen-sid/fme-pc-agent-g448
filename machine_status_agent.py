@@ -847,6 +847,9 @@ class TopwinDbReader:
         self._last_read_at: float = 0.0
         self._cached_prod_date: str = ""
         self._cached_shifts: dict[str, dict[str, Any]] = self._empty_shifts()
+        self._state_prod_date: str = ""
+        self._row_baselines: dict[str, dict[str, int]] = {}
+        self._accumulated_shifts: dict[str, dict[str, Any]] = self._empty_shifts()
 
     @staticmethod
     def _empty_shifts() -> dict[str, dict[str, Any]]:
@@ -855,6 +858,49 @@ class TopwinDbReader:
             "B": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
             "C": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
         }
+
+    def _state_file_path(self, prod_date_str: str) -> Path:
+        return BASE_DIR / f".g448_db_state_{prod_date_str}.json"
+
+    def _load_state(self, prod_date_str: str) -> None:
+        if self._state_prod_date == prod_date_str:
+            return
+        self._state_prod_date = prod_date_str
+        self._row_baselines = {}
+        self._accumulated_shifts = self._empty_shifts()
+        state_path = self._state_file_path(prod_date_str)
+        if state_path.exists():
+            try:
+                data = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(data.get("row_baselines"), dict):
+                    self._row_baselines = data["row_baselines"]
+                if isinstance(data.get("shifts"), dict):
+                    for sid in ("A", "B", "C"):
+                        if isinstance(data["shifts"].get(sid), dict):
+                            self._accumulated_shifts[sid]["production_count"] = int(data["shifts"][sid].get("production_count", 0))
+                            self._accumulated_shifts[sid]["cfm_error_f"] = int(data["shifts"][sid].get("cfm_error_f", 0))
+                            self._accumulated_shifts[sid]["cfm_error_r"] = int(data["shifts"][sid].get("cfm_error_r", 0))
+            except (OSError, ValueError, TypeError):
+                pass
+
+    def _save_state(self, prod_date_str: str) -> None:
+        state_path = self._state_file_path(prod_date_str)
+        try:
+            payload = {
+                "prod_date": prod_date_str,
+                "row_baselines": self._row_baselines,
+                "shifts": {
+                    sid: {
+                        "production_count": int(self._accumulated_shifts[sid]["production_count"]),
+                        "cfm_error_f": int(self._accumulated_shifts[sid]["cfm_error_f"]),
+                        "cfm_error_r": int(self._accumulated_shifts[sid]["cfm_error_r"]),
+                    }
+                    for sid in ("A", "B", "C")
+                },
+            }
+            state_path.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError:
+            pass
 
     def invalidate_cache(self) -> None:
         self._last_read_at = 0.0
@@ -867,7 +913,13 @@ class TopwinDbReader:
         ):
             return self._cached_shifts
 
+        self._load_state(prod_date_str)
         shifts = self._empty_shifts()
+        for sid in ("A", "B", "C"):
+            shifts[sid]["production_count"] = int(self._accumulated_shifts[sid]["production_count"])
+            shifts[sid]["cfm_error_f"] = int(self._accumulated_shifts[sid]["cfm_error_f"])
+            shifts[sid]["cfm_error_r"] = int(self._accumulated_shifts[sid]["cfm_error_r"])
+
         if not self.db_path.exists():
             return shifts
 
@@ -883,14 +935,16 @@ class TopwinDbReader:
 
         uri = f"file:{self.db_path}?mode=ro"
         conn: sqlite3.Connection | None = None
+        state_dirty = False
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
             cur = conn.cursor()
 
             # 1. Production count & Side 1 (F) / Side 2 (R) CFM errors from ProductionRecords
+            # Use per-row delta tracking so open batches never jump or double-count across shift changes.
             rows = cur.execute(
                 """
-                SELECT DateTimeInWork, DateTimeEnd, TotalGood, NoGoodTerminalSide1, NoGoodTerminalSide2
+                SELECT rowid, DateTimeInWork, DateTimeEnd, TotalGood, NoGoodTerminalSide1, NoGoodTerminalSide2
                 FROM ProductionRecords
                 WHERE DateTimeInWork >= ? AND DateTimeInWork <= ?
                 """,
@@ -898,28 +952,54 @@ class TopwinDbReader:
             ).fetchall()
             now_local = datetime.now()
             curr_prod_date = get_prod_date_and_shift(now_local)[0]
-            for dt_in_work, dt_end, total_good, ng_s1, ng_s2 in rows:
-                good = int(total_good or 0)
-                err_f = int(ng_s1 or 0)
-                err_r = int(ng_s2 or 0)
+            for row_id, dt_in_work, dt_end, total_good, ng_s1, ng_s2 in rows:
+                good = max(0, int(total_good or 0))
+                err_f = max(0, int(ng_s1 or 0))
+                err_r = max(0, int(ng_s2 or 0))
                 if good <= 0 and err_f <= 0 and err_r <= 0:
                     continue
+
+                row_key = f"{row_id}|{dt_in_work or ''}"
+                prev = self._row_baselines.get(row_key)
                 end_dt = parse_utc_timestamp(dt_end)
                 in_dt = parse_utc_timestamp(dt_in_work)
-                if end_dt is not None:
-                    ref_dt = end_dt
-                elif in_dt is not None and curr_prod_date == prod_date_str:
-                    # Open/running batch without DateTimeEnd yet: attribute live output to current shift
-                    ref_dt = now_local
+
+                if prev is None:
+                    # First time seeing this batch row: anchor open batch to its start time (or current time if same shift)
+                    ref_dt = end_dt if end_dt is not None else in_dt
+                    if ref_dt is None and curr_prod_date == prod_date_str:
+                        ref_dt = now_local
+                    delta_good, delta_f, delta_r = good, err_f, err_r
                 else:
-                    ref_dt = in_dt
-                if ref_dt is None:
+                    delta_good = max(0, good - int(prev.get("good", 0)))
+                    delta_f = max(0, err_f - int(prev.get("f", 0)))
+                    delta_r = max(0, err_r - int(prev.get("r", 0)))
+                    if end_dt is not None:
+                        ref_dt = end_dt
+                    elif curr_prod_date == prod_date_str:
+                        ref_dt = now_local
+                    else:
+                        ref_dt = in_dt
+
+                if prev is None or good != prev.get("good") or err_f != prev.get("f") or err_r != prev.get("r"):
+                    self._row_baselines[row_key] = {"good": good, "f": err_f, "r": err_r}
+                    state_dirty = True
+
+                if ref_dt is None or (delta_good <= 0 and delta_f <= 0 and delta_r <= 0):
                     continue
+
                 p_date, sid = get_prod_date_and_shift(ref_dt)
-                if p_date == prod_date_str and sid in shifts:
-                    shifts[sid]["production_count"] += max(0, good)
-                    shifts[sid]["cfm_error_f"] += max(0, err_f)
-                    shifts[sid]["cfm_error_r"] += max(0, err_r)
+                if p_date == prod_date_str and sid in self._accumulated_shifts:
+                    self._accumulated_shifts[sid]["production_count"] += delta_good
+                    self._accumulated_shifts[sid]["cfm_error_f"] += delta_f
+                    self._accumulated_shifts[sid]["cfm_error_r"] += delta_r
+                    shifts[sid]["production_count"] = self._accumulated_shifts[sid]["production_count"]
+                    shifts[sid]["cfm_error_f"] = self._accumulated_shifts[sid]["cfm_error_f"]
+                    shifts[sid]["cfm_error_r"] = self._accumulated_shifts[sid]["cfm_error_r"]
+                    state_dirty = True
+
+            if state_dirty:
+                self._save_state(prod_date_str)
 
             # 2. Runtime from DevicePerformances (Productive is in milliseconds)
             dev_rows = cur.execute(
