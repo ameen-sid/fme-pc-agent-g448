@@ -76,7 +76,7 @@ HMI_TXT_STATE_RE = re.compile(
 )
 HMI_TXT_DEPOSIT_RE = re.compile(r"DepositBundleCommand:\s*DepositLeadsetAsync\b.*\bgood='(True|False)'")
 HMI_TXT_DEPOSIT_TRAY_RE = re.compile(
-    r"DepositBundleCommand:\s*DepositLeadsetAsync\s+Deposit LeadSet to\s+'\"([^\"]+)\"'.*?\bType='\"([^\"]+)\"'"
+    r"DepositBundleCommand:\s*DepositLeadsetAsync\s+Deposit LeadSet to\s+'\"?([^'\"]+)\"?'.*?\bType='\"?([^'\"]+)\"?'"
 )
 HMI_TXT_ERROR_RE = re.compile(r"ErrorQueueItemCommand:\s*ExecuteAsync\s*\(.*?Message='([^']*)'")
 HMI_TXT_ERROR_ID_RE = re.compile(r"ErrorId='\"?([^'\"]+)\"?'")
