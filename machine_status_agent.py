@@ -75,6 +75,9 @@ HMI_TXT_STATE_RE = re.compile(
     r"ChangeMachineStateQueueItemCommand:\s*ExecuteAsync\s*\(RunningState='([^']*)'\s+PowerState='([^']*)'\s+Reason='([^']*)'"
 )
 HMI_TXT_DEPOSIT_RE = re.compile(r"DepositBundleCommand:\s*DepositLeadsetAsync\b.*\bgood='(True|False)'")
+HMI_TXT_DEPOSIT_TRAY_RE = re.compile(
+    r"DepositBundleCommand:\s*DepositLeadsetAsync\s+Deposit LeadSet to\s+'\"([^\"]+)\"'.*?\bType='\"([^\"]+)\"'"
+)
 HMI_TXT_ERROR_RE = re.compile(r"ErrorQueueItemCommand:\s*ExecuteAsync\s*\(.*?Message='([^']*)'")
 HMI_TXT_ERROR_ID_RE = re.compile(r"ErrorId='\"?([^'\"]+)\"?'")
 
@@ -526,7 +529,7 @@ class KomaxHmiLogTracker:
         if not self.current_date or ev_prod == self.current_date:
             self.shift_totals[ev_shift]["cfm_error_r"] += 1
 
-    def _record_deposit(self, is_good: bool | None, dt: datetime | None) -> None:
+    def _record_deposit(self, is_good: bool | None, dt: datetime | None, count_ng: bool = False) -> None:
         if dt is None:
             return
         self.last_crimp_at = dt.isoformat(timespec="milliseconds")
@@ -537,6 +540,8 @@ class KomaxHmiLogTracker:
                 self.shift_totals[ev_shift]["production_count"] += 1
                 self._crimp_times.append(dt)
                 self._prune_crimps(dt)
+            elif is_good is False and count_ng:
+                self.shift_totals[ev_shift]["cfm_error_r"] += 1
 
     def _process_txt_line(self, line: str) -> bool:
         m_line = HMI_TXT_LINE_RE.match(line)
@@ -561,6 +566,16 @@ class KomaxHmiLogTracker:
                 return self._apply_hmi_state(m_rs.group(1), "", None, dt, source="MachineStateProvider")
             return False
 
+        m_tray = HMI_TXT_DEPOSIT_TRAY_RE.search(body)
+        if m_tray:
+            dest, item_type = m_tray.group(1), m_tray.group(2)
+            if item_type == "Production":
+                if dest == "TrashBin":
+                    self._record_deposit(False, dt, count_ng=True)
+                else:
+                    self._record_deposit(True, dt)
+            return False
+
         m_dep = HMI_TXT_DEPOSIT_RE.search(body)
         if m_dep:
             self._record_deposit(m_dep.group(1) == "True", dt)
@@ -571,8 +586,6 @@ class KomaxHmiLogTracker:
             err_msg = m_err.group(1)
             self.last_event = f"Error: {err_msg}"
             self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
-            m_eid = HMI_TXT_ERROR_ID_RE.search(body)
-            self._record_cfa_error(err_msg, dt, m_eid.group(1) if m_eid else None)
         return False
 
     def _process_line(self, line: str) -> bool:
