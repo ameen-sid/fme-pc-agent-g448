@@ -68,12 +68,15 @@ JOB_JSON_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+([+-]\d{2}:\d{2}).*?(?:AddOrUpdateJobPerformanceRecord-jobList|AddJobWorkflowPerformanceRecord-_jobWorkflowStateMachineList|EndCurrentWorkflowStep-_jobStateMachineList|EndUpdateJobPerformanceRecord-endList):\s*(\[.*\])\s*$"
 )
 HMI_RUNNING_STATE_RE = re.compile(r"RunningState=([A-Za-z]+)")
-HMI_TXT_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\s+\[\d+\]\s+\w+\s+.*?\s+-\s+(.*)$")
+HMI_TXT_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[.,]\d+)?)(?:\s+([+-]\d{2}:\d{2})\s+<\d+>)?\s+\[?\w+\]?\s+.*?\s+-\s+(.*)$"
+)
 HMI_TXT_STATE_RE = re.compile(
     r"ChangeMachineStateQueueItemCommand:\s*ExecuteAsync\s*\(RunningState='([^']*)'\s+PowerState='([^']*)'\s+Reason='([^']*)'"
 )
 HMI_TXT_DEPOSIT_RE = re.compile(r"DepositBundleCommand:\s*DepositLeadsetAsync\b.*\bgood='(True|False)'")
 HMI_TXT_ERROR_RE = re.compile(r"ErrorQueueItemCommand:\s*ExecuteAsync\s*\(.*?Message='([^']*)'")
+HMI_TXT_ERROR_ID_RE = re.compile(r"ErrorId='\"?([^'\"]+)\"?'")
 
 DEVICE_STATE_MAP: dict[str, tuple[int, str]] = {
     "Running": (4, "RUNNING"),
@@ -340,9 +343,9 @@ def parse_utc_timestamp(ts_str: str | None) -> datetime | None:
 def parse_log_timestamp(ts_str: str) -> datetime | None:
     s = ts_str.strip()
     if "+" in s[10:]:
-        s = s[: s.rfind("+")]
+        s = s[: s.rfind("+")].strip()
     elif "-" in s[19:]:
-        s = s[: s.rfind("-")]
+        s = s[: s.rfind("-")].strip()
     s = s.rstrip("Z").replace("T", " ")
     if "." in s:
         base, frac = s.split(".", 1)
@@ -439,6 +442,7 @@ class KomaxHmiLogTracker:
         self.last_heartbeat_at: str | None = None
         self.last_crimp_at: str | None = None
         self._crimp_times: deque[datetime] = deque()
+        self._seen_cfa_error_ids: set[str] = set()
         self.run_started_at: datetime | None = None
         self.shift_totals: dict[str, dict[str, Any]] = {
             "A": {"production_count": 0, "runtime_seconds": 0.0, "cfm_error_f": 0, "cfm_error_r": 0},
@@ -509,6 +513,19 @@ class KomaxHmiLogTracker:
         self._update_runtime(prev_status, self.log_status, dt)
         return changed
 
+    def _record_cfa_error(self, msg: str, dt: datetime | None, error_id: str | None = None) -> None:
+        if "EcatCrimpModuleCFA" not in msg:
+            return
+        if error_id:
+            if error_id in self._seen_cfa_error_ids:
+                return
+            self._seen_cfa_error_ids.add(error_id)
+        if dt is None:
+            return
+        ev_prod, ev_shift = get_prod_date_and_shift(dt)
+        if not self.current_date or ev_prod == self.current_date:
+            self.shift_totals[ev_shift]["cfm_error_r"] += 1
+
     def _record_deposit(self, is_good: bool | None, dt: datetime | None) -> None:
         if dt is None:
             return
@@ -520,16 +537,17 @@ class KomaxHmiLogTracker:
                 self.shift_totals[ev_shift]["production_count"] += 1
                 self._crimp_times.append(dt)
                 self._prune_crimps(dt)
-            elif is_good is False:
-                self.shift_totals[ev_shift]["cfm_error_r"] += 1
 
     def _process_txt_line(self, line: str) -> bool:
         m_line = HMI_TXT_LINE_RE.match(line)
         if not m_line:
             return False
-        ts_raw, body = m_line.groups()
-        # KomaxHMI LogOutput.txt timestamps are UTC; convert to IST (+05:30)
-        dt = parse_utc_timestamp(ts_raw.replace(",", "."))
+        ts_raw, tz_raw, body = m_line.groups()
+        # Lines with +05:30 are already IST local; lines without tz are UTC LogOutput.txt
+        if tz_raw:
+            dt = parse_log_timestamp(f"{ts_raw.replace(',', '.')} {tz_raw}")
+        else:
+            dt = parse_utc_timestamp(ts_raw.replace(",", "."))
         if dt is None:
             return False
 
@@ -550,8 +568,11 @@ class KomaxHmiLogTracker:
 
         m_err = HMI_TXT_ERROR_RE.search(body)
         if m_err:
-            self.last_event = f"Error: {m_err.group(1)}"
+            err_msg = m_err.group(1)
+            self.last_event = f"Error: {err_msg}"
             self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+            m_eid = HMI_TXT_ERROR_ID_RE.search(body)
+            self._record_cfa_error(err_msg, dt, m_eid.group(1) if m_eid else None)
         return False
 
     def _process_line(self, line: str) -> bool:
@@ -590,11 +611,13 @@ class KomaxHmiLogTracker:
             return False
 
         if cls == "ErrorQueueItemCommand":
-            msg = props.get("2")
+            msg = str(props.get("2") or "")
             if msg:
                 self.last_event = f"Error: {msg}"
             if dt is not None:
                 self.last_heartbeat_at = dt.isoformat(timespec="milliseconds")
+            err_id = str(props.get("1") or "").strip() or None
+            self._record_cfa_error(msg, dt, err_id)
             return False
 
         return False
@@ -602,6 +625,7 @@ class KomaxHmiLogTracker:
     def _load_today_history(self, log_dir: Path, prod_date_str: str) -> None:
         self.current_date = prod_date_str
         self.file_offsets.clear()
+        self._seen_cfa_error_ids.clear()
         self.run_started_at = None
         self._crimp_times.clear()
         self.shift_totals = {
